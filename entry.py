@@ -1,4 +1,4 @@
-"""Beat the slime mould -- entry satu file v9combo (24 Des 2026).
+"""Beat the slime mould -- entry satu file v12 (25 Des 2026).
 
 Pipeline generik saat ini (tanpa oracle per kota, tanpa membaca cities/):
   1. generic_targets(): target cov/det/cut dari fitur people+peaks saja.
@@ -63,21 +63,45 @@ Pipeline generik saat ini (tanpa oracle per kota, tanpa membaca cities/):
      tanpa ini grasp Berlin std-cut.0190 terpilih lalu judge
      cut.0454 gagal 150, base .0163 yang aman). Tie-break urutan
      base, rexp05, probsharp_tcut86, grasp015, probmid92.
-  4. Geo post-polish DUA pass (geo.Net + WNet/geo_weighted, seed11,
-     1200 iterasi counted/pass, objective standar WCOV/WDET/WCUT):
-     pass1 strict target asli, diterima hanya feas-strict
-     (cov>=tcov-.003, det<=tdet+.003, cut<=tcut+.003, 1 komponen)
-     + len turun; pass2 slack005 dari net terbaik sejauh ini,
-     target geo (tcov-.005, tdet+.01, tcut+min(.01,.2*tcut)),
-     diterima hanya cov/det/cut di dalam batas slack itu + len
+  4. Geo post-polish (geo.Net + WNet/geo_weighted, objective
+     standar WCOV/WDET/WCUT): pass1 strict target asli
+     @geo_iters (5000 bila edges<=24000, else 1200) seed11,
+     diterima hanya feas-strict (cov>=tcov-.003, det<=tdet+.003,
+     cut<=tcut+.003, 1 komponen) + len turun; pass2 slack005
+     @geo_iters seed11 target (tcov-.005, tdet+.01,
+     tcut+min(.01,.2*tcut)), diterima hanya di dalam batas slack
+     + len turun; chain pass3-5 3600/1200/1200 seed11/23/37
+     target (tcov-.01, tdet+.01, tcut+slack), terima bound+len
      turun. Selain itu net sebelumnya dipakai apa adanya.
-Deterministik: seed tetap 7 semua arm + 11 geo, hitungan iterasi.
-Budget T=clip(24e6/edge,500,2400), ARM_SCALE di bawah. Final 2
-prosesor: 5 arm jalan paralel (os.fork 5 worker, affinity>=2)
-@int(T/2*ARM_SCALE) iterasi/arm; bila affinity<2 atau fork gagal,
-arm sekuensial @int(T/5*ARM_SCALE) iterasi/arm (total CPU sama
-orde). ARM_SCALE dipilih dari ekstrapolasi CPU Seoul terukur
-@240 agar wall 2-proc <=~540 dtk (lihat STATUS v9combo).
+  5. v12 checkpoint POST-geo: tiap arm snapshot best-so-far di
+     iterasi tier1.0 (T//2 paralel); kandidat arm terpilih
+     tier1.0 dan tier akhir (tier T>=1300 x2, T>=1000 x1.5, else
+     x1) masing-masing di-geo pipeline penuh PARALEL fork-2,
+     dipilih adj3 internal post-geo terendah (adj thd bound
+     chain tcov-.01/tdet+.01/tcut+slack), tie -> tier akhir.
+     Satu kandidat saja bila sel snapshot = sel akhir. Terukur:
+     mencegah regresi geo Warsaw-like (79,3563 -> 79,0489),
+     adj3 memilih judge-terbaik 4/4 kota tier; seleksi pre-geo
+     tidak punya sinyal ini (adj monoton).
+  6. v12 kota edges>24000: grasp015 di-cap 25% iterasi (tidak
+     pernah terpilih di kota edges>24000 terukur, gap adj
+     +5,0..+19,2; Seoul-like LPT 685->549, skor identik) dan
+     geoext A2 seed53+71 x1200 tcov-.01 sesudah chain (Seoul
+     -0,2412 terukur). Rule generik hanya edges: edges>24000
+     <=> T<1000 <=> tier1.0 (satu kandidat geo) + geo1200, dan
+     cap grasp mendanai geoext +~43 cpu (LPT ~592<600); kota
+     edges<=24000 tier>=1.5 + geo5000 + dua kandidat geo +
+     grasp tanpa cap, headroom LPT tipis (Vienna-like 593,
+     +geoext ~20 -> 613>600) jadi geoext tidak dijalankan.
+Deterministik: seed tetap 7 arm, 11/23/37 geo, 53/71 geoext,
+hitungan iterasi counted (bukan waktu).
+Budget T=clip(24e6/edge,500,2400), ARM_SCALE=1.0. Final 2
+prosesor: 5 arm paralel (os.fork 5 worker, affinity>=2)
+@int(T//2*ARM_SCALE*tier) iterasi/arm (grasp cap di atas),
+snapshot @int(T//2*ARM_SCALE), lalu geo kandidat paralel
+fork-2 (wall = max cpu kandidat); bila affinity<2/fork gagal,
+arm sekuensial @int(T/5*ARM_SCALE) snapshot rasio tier sama,
+geo kandidat sekuensial.
 Hanya stdlib + numpy + scipy (requirements kit). Tanpa internet.
 Interface kit: python entry.py city.json network.json
 Env SLIME_ITERS hanya untuk uji budget kecil lokal; final tidak memakainya.
@@ -1931,59 +1955,116 @@ def solve_grasp(Cf, tcov, tdet, tcut, iters, sigma, seed=7):
             best, bestm, bestobj = cand, m2, obj2
     return best, bestm, bestobj
 
-# ---- portfolio 5-arm + seleksi aman ----
+# ---- portfolio 5-arm + seleksi aman + checkpoint post-geo (v12) ----
 
 ARM_SCALE = 1.0  # diset dari ekstrapolasi runtime Seoul (STATUS v9)
 
 
-def _run_arm(C, name, tcov, tdet, tcut, arm_iters, seed=7):
-    """Satu arm; return (name, sel, m_model_sendiri, done, cpu_s).
-    REXP global diset per arm dan direstore (aman sekuensial; di worker
-    fork tiap proses punya salinan sendiri)."""
+def _solve_iters_checkpoint(Cf, tcov, tdet, tcut, iters,
+                            snapshot_iters, seed=7):
+    """Replika persis solve_iters_fast (rng/urutan iterasi sama) +
+    snapshot best-so-far sesudah iterasi snapshot_iters (tier1.0).
+    Return (best, bestm, bestobj, done, snap_sel, snap_m). Snapshot
+    >= iters -> snapshot = hasil akhir; snapshot 0 -> best awal."""
+    sel = initial_mst(Cf.C)
+    sel = greedy_add_fast(Cf, sel, tcov + 0.02, tdet, tcut)
+    sel, m, obj = prune_fast(Cf, sel, tcov, tdet, tcut)
+    rng = np.random.default_rng(seed)
+    best, bestm, bestobj = sel.copy(), m, obj
+    snap_sel = snap_m = None
+    if snapshot_iters is not None and snapshot_iters <= 0:
+        snap_sel, snap_m = best.copy(), dict(bestm)
+    done = 0
+    for it in range(1, iters + 1):
+        cand = _perturb(Cf, best, rng)
+        cand = reconnect_fast(Cf, cand)
+        cand = greedy_add_fast(Cf, cand, tcov + 0.02, tdet, tcut)
+        cand, m2, obj2 = prune_fast(Cf, cand, tcov, tdet, tcut)
+        done = it
+        if obj2 < bestobj - 1e-9:
+            best, bestm, bestobj = cand, m2, obj2
+        if snapshot_iters is not None and it == snapshot_iters:
+            snap_sel, snap_m = best.copy(), dict(bestm)
+    if snap_sel is None:
+        snap_sel, snap_m = best.copy(), dict(bestm)
+    return best, bestm, bestobj, done, snap_sel, snap_m
+
+
+def _solve_grasp_checkpoint(Cf, tcov, tdet, tcut, iters, sigma,
+                            snapshot_iters, seed=7):
+    """Replika persis solve_grasp + snapshot best-so-far tier1.0."""
+    rng = np.random.default_rng(seed)
+    grng = np.random.default_rng(seed + 424243)
+
+    def repair(sel):
+        sel = reconnect_fast(Cf, sel)
+        sel = greedy_grasp(Cf, sel, tcov + 0.02, tdet, tcut, grng,
+                           sigma)
+        return prune_fast(Cf, sel, tcov, tdet, tcut)
+
+    sel, m, obj = repair(initial_mst(Cf.C))
+    best, bestm, bestobj = sel.copy(), m, obj
+    snap_sel = snap_m = None
+    if snapshot_iters is not None and snapshot_iters <= 0:
+        snap_sel, snap_m = best.copy(), dict(bestm)
+    for it in range(1, iters + 1):
+        cand = _perturb(Cf, best, rng)
+        cand, m2, obj2 = repair(cand)
+        if obj2 < bestobj - 1e-9:
+            best, bestm, bestobj = cand, m2, obj2
+        if snapshot_iters is not None and it == snapshot_iters:
+            snap_sel, snap_m = best.copy(), dict(bestm)
+    if snap_sel is None:
+        snap_sel, snap_m = best.copy(), dict(bestm)
+    return best, bestm, bestobj, snap_sel, snap_m
+
+
+def _run_arm(C, name, tcov, tdet, tcut, arm_iters, seed=7,
+             snapshot_iters=None):
+    """Satu arm; return (name, sel, m_sendiri, done, cpu_s,
+    snap_sel, snap_m_sendiri). REXP global diset per arm dan
+    direstore (aman sekuensial; di worker fork salinan sendiri)."""
     global REXP
     old_rexp = REXP
     p0 = time.process_time()
     try:
-        if name == 'base':
+        if name == 'grasp015':
             REXP = 0.8
             Cf = FastCity(C)
-            sel, m, obj, done = solve_iters_fast(
-                Cf, tcov, tdet, tcut, iters=arm_iters, seed=seed,
-                log=lambda s: None)
-        elif name == 'rexp05':
-            REXP = 0.5
-            Cf = FastCity(C)
-            sel, m, obj, done = solve_iters_fast(
-                Cf, tcov, tdet, tcut, iters=arm_iters, seed=seed,
-                log=lambda s: None)
-        elif name == 'probsharp_tcut86':
-            REXP = 0.8
-            r = np.arange(C.npeak, dtype=float)
-            pp = 1.0 / (1.0 + np.exp((r - 40.0) / 10.0))
-            Cf = FastCity(C, peak_prob=pp)
-            sel, m, obj, done = solve_iters_fast(
-                Cf, tcov, tdet, 0.86 * tcut, iters=arm_iters, seed=seed,
-                log=lambda s: None)
-        elif name == 'grasp015':
-            REXP = 0.8
-            Cf = FastCity(C)
-            sel, m, obj = solve_grasp(Cf, tcov, tdet, tcut,
-                                      arm_iters, 0.15, seed=seed)
+            sel, m, obj, snap_sel, snap_m = _solve_grasp_checkpoint(
+                Cf, tcov, tdet, tcut, arm_iters, 0.15,
+                snapshot_iters, seed=seed)
             done = arm_iters
-        elif name == 'probmid92':
-            REXP = 0.8
-            r = np.arange(C.npeak, dtype=float)
-            pp = 1.0 / (1.0 + np.exp((r - 46.0) / 14.0))
-            Cf = FastCity(C, peak_prob=pp)
-            sel, m, obj, done = solve_iters_fast(
-                Cf, tcov, tdet, 0.92 * tcut, iters=arm_iters, seed=seed,
-                log=lambda s: None)
         else:
-            raise ValueError(name)
+            if name == 'base':
+                REXP = 0.8
+                Cf = FastCity(C)
+                arm_tcut = tcut
+            elif name == 'rexp05':
+                REXP = 0.5
+                Cf = FastCity(C)
+                arm_tcut = tcut
+            elif name == 'probsharp_tcut86':
+                REXP = 0.8
+                r = np.arange(C.npeak, dtype=float)
+                pp = 1.0 / (1.0 + np.exp((r - 40.0) / 10.0))
+                Cf = FastCity(C, peak_prob=pp)
+                arm_tcut = 0.86 * tcut
+            elif name == 'probmid92':
+                REXP = 0.8
+                r = np.arange(C.npeak, dtype=float)
+                pp = 1.0 / (1.0 + np.exp((r - 46.0) / 14.0))
+                Cf = FastCity(C, peak_prob=pp)
+                arm_tcut = 0.92 * tcut
+            else:
+                raise ValueError(name)
+            sel, m, obj, done, snap_sel, snap_m =                 _solve_iters_checkpoint(
+                    Cf, tcov, tdet, arm_tcut, arm_iters,
+                    snapshot_iters, seed=seed)
     finally:
         REXP = old_rexp
-    return name, sel, m, done, time.process_time() - p0
-
+    return (name, sel, m, done, time.process_time() - p0,
+            snap_sel, snap_m)
 
 
 def _select_arm(cands, tcov, tdet, tcut):
@@ -2020,12 +2101,23 @@ def _select_arm(cands, tcov, tdet, tcut):
     return idx, info
 
 
-def solve_portfolio(C, tcov, tdet, tcut, arm_iters, parallel=False):
-    """Jalankan kedua arm @arm_iters iterasi counted seed7, pilih aman.
-    parallel hanya mode eksekusi (fork Pool2); hasil identik.
-    Return (sel, m_std_pilihan, records) records per arm utk log/eval."""
+def solve_portfolio(C, tcov, tdet, tcut, arm_iters, parallel=False,
+                    snapshot_iters=None, grasp_iters=None):
+    """Jalankan 5 arm @arm_iters iterasi counted seed7 (grasp015
+    @grasp_iters bila diberi, cap kota edges besar), snapshot tiap
+    arm @snapshot_iters (tier1.0), pilih aman kandidat akhir dan
+    kandidat snapshot secara terpisah di model standar.
+    parallel hanya mode eksekusi (fork 5 worker); hasil identik.
+    Return (sel, m_std, records, snapshot) snapshot=dict(sel, m_std,
+    chosen, records)."""
     names = ['base', 'rexp05', 'probsharp_tcut86', 'grasp015',
              'probmid92']
+    iters_of = {n: (grasp_iters if (n == 'grasp015'
+                                    and grasp_iters is not None)
+                    else arm_iters) for n in names}
+    snap_of = {n: (None if snapshot_iters is None
+                   else min(snapshot_iters, iters_of[n]))
+               for n in names}
     raw = None
     if parallel:
         # os.fork manual (bukan Pool): tidak perlu pickle fungsi, jalan
@@ -2037,10 +2129,13 @@ def solve_portfolio(C, tcov, tdet, tcut, arm_iters, parallel=False):
             if pid == 0:  # child
                 try:
                     os.close(rfd)
-                    nm, sel, m, done, cpu = _run_arm(
-                        C, name, tcov, tdet, tcut, arm_iters)
+                    (nm, sel, m, done, cpu, snap_sel,
+                     snap_m) = _run_arm(
+                        C, name, tcov, tdet, tcut, iters_of[name],
+                        snapshot_iters=snap_of[name])
                     data = _pickle.dumps(
-                        (nm, np.where(sel)[0].tolist(), m, done, cpu))
+                        (nm, np.where(sel)[0].tolist(), m, done, cpu,
+                         np.where(snap_sel)[0].tolist(), snap_m))
                     while data:
                         nw = os.write(wfd, data)
                         data = data[nw:]
@@ -2069,21 +2164,30 @@ def solve_portfolio(C, tcov, tdet, tcut, arm_iters, parallel=False):
         if not ok or len(got) != len(names):
             raise RuntimeError('arm worker gagal')
         raw = []
-        for name, idxs, m, done, cpu in got:
+        for name, idxs, m, done, cpu, snap_idxs, snap_m in got:
             sel = np.zeros(len(C.edges), dtype=bool)
             sel[idxs] = True
-            raw.append((name, sel, m, done, cpu))
+            snap_sel = np.zeros(len(C.edges), dtype=bool)
+            snap_sel[snap_idxs] = True
+            raw.append((name, sel, m, done, cpu, snap_sel, snap_m))
     else:
-        raw = [_run_arm(C, n, tcov, tdet, tcut, arm_iters)
-               for n in names]
+        raw = [_run_arm(C, n, tcov, tdet, tcut, iters_of[n],
+                        snapshot_iters=snap_of[n]) for n in names]
     Cf_std = FastCity(C)
-    cands, records = [], []
-    for name, sel, m_own, done, cpu in raw:
+    cands, records, snap_cands, snap_records = [], [], [], []
+    for name, sel, m_own, done, cpu, snap_sel, snap_m_own in raw:
         m_std = build_state(Cf_std, sel.copy()).m
         cands.append((name, sel, m_std))
         records.append(dict(name=name, sel=sel, m_own=m_own,
                             m_std=m_std, done=done, cpu_s=cpu,
-                            arm_iters=arm_iters))
+                            arm_iters=iters_of[name],
+                            snapshot_iters=snap_of[name],
+                            snap_sel=snap_sel))
+        snap_m_std = build_state(Cf_std, snap_sel.copy()).m
+        snap_cands.append((name, snap_sel, snap_m_std))
+        snap_records.append(dict(name=name, sel=snap_sel,
+                                 m_own=snap_m_own, m_std=snap_m_std,
+                                 arm_iters=snap_of[name]))
     idx, info = _select_arm(cands, tcov, tdet, tcut)
     for rec, inf in zip(records, info):
         rec['feas_std'] = inf['feas_std']
@@ -2091,7 +2195,19 @@ def solve_portfolio(C, tcov, tdet, tcut, arm_iters, parallel=False):
         rec['std_obj'] = inf['std_obj']
         rec['chosen'] = False
     records[idx]['chosen'] = True
-    return cands[idx][1], cands[idx][2], records
+    if snapshot_iters is None:
+        sidx, sinfo = idx, info
+    else:
+        sidx, sinfo = _select_arm(snap_cands, tcov, tdet, tcut)
+    for rec, inf in zip(snap_records, sinfo):
+        rec['feas_std'] = inf['feas_std']
+        rec['adj'] = inf['adj']
+        rec['std_obj'] = inf['std_obj']
+        rec['chosen'] = False
+    snap_records[sidx]['chosen'] = True
+    snapshot = dict(sel=snap_cands[sidx][1], m_std=snap_cands[sidx][2],
+                    chosen=snap_cands[sidx][0], records=snap_records)
+    return cands[idx][1], cands[idx][2], records, snapshot
 
 
 def _feas_strict(m, tcov, tdet, tcut):
@@ -2100,66 +2216,41 @@ def _feas_strict(m, tcov, tdet, tcut):
             and m['cut'] <= tcut + 0.003)
 
 
-def solve_full(people, peaks, iters=None, arm_iters=None,
-               geo_iters=None):
-    """Pipeline penuh; return dict nodes/links/targets/records/geo.
-    iters = budget T (arm T/2*ARM_SCALE paralel 2-proc,
-    T/5*ARM_SCALE sekuensial);
-    arm_iters eksplisit (eval A/B) = sekuensial @arm_iters/arm,
-    hasil counted-iter identik mode paralel."""
-    (tcov, tdet, tcut), info = generic_targets(people, peaks)
-    city = {'people': people, 'peaks': peaks}
-    t_build = time.process_time()
-    C = Union75City(city)
-    build_cpu = time.process_time() - t_build
-    if iters is None:
-        iters = int(np.clip(round(24000000 / max(len(C.edges), 1)),
-                            500, 2400))
-    if geo_iters is None:
-        # geo5000 kota kecil (madridvienna terukur), Seoul besar 1200
-        geo_iters = 5000 if len(C.edges) <= 24000 else 1200
-    # arm tier skala final (madridvienna): T>=1300 x2, T>=1000 x1.5
-    arm_tier = 2.0 if iters >= 1300 else 1.5 if iters >= 1000 else 1.0
-    if arm_iters is not None:
-        sel, m, records = solve_portfolio(
-            C, tcov, tdet, tcut, arm_iters, parallel=False)
-        mode = 'seq-eval'
-    else:
-        try:
-            ncpu = len(os.sched_getaffinity(0))
-        except Exception:
-            ncpu = os.cpu_count() or 1
-        if ncpu >= 2:
-            try:
-                sel, m, records = solve_portfolio(
-                    C, tcov, tdet, tcut,
-                    max(1, int(iters // 2 * ARM_SCALE * arm_tier)),
-                    parallel=True)
-                mode = 'par5'
-            except Exception:
-                sel, m, records = solve_portfolio(
-                    C, tcov, tdet, tcut, max(1, int(iters / 5 * ARM_SCALE)),
-                    parallel=False)
-                mode = 'seq-split'
-        else:
-            sel, m, records = solve_portfolio(
-                C, tcov, tdet, tcut, max(1, int(iters / 5 * ARM_SCALE)),
-                parallel=False)
-            mode = 'seq-split'
-    links0 = [[int(C.edges[i][0]), int(C.edges[i][1])]
-              for i in np.where(sel)[0]]
-    nodes0 = C.nodes.tolist()
-    # geo dua pass: strict1200 lalu slack005-1200 (seed11 keduanya)
+def _adj3(m, tcov, tdet, tcut):
+    """Adj internal post-geo thd bound chain (tcov-.01/tdet+.01/
+    tcut+slack), formula adj seleksi arm persis (runtime_checkpoint
+    adj_of thd gtgt3). Kandidat feas di bound -> adj3 = length
+    (+guard ekor cut bila tcut+slack<=.025). Tanpa judge."""
+    gtgt3 = (tcov - 0.01, tdet + 0.01,
+             tcut + min(0.01, 0.2 * tcut))
+    a = (m['length'] + 2000.0 * max(0.0, gtgt3[0] - m['cov'])
+         + 300.0 * max(0.0, m['detour'] - gtgt3[1])
+         + 500.0 * max(0.0, m['cut'] - gtgt3[2])
+         + 2000.0 * (m['ncomp'] - 1))
+    if gtgt3[2] <= 0.025:
+        a += 6000.0 * max(0.0, m['cut'] - (gtgt3[2] - 0.005))
+    return a
+
+
+def _geo_candidate(city, nodes0, links0, m_port, targets, geo_iters,
+                   geoext, label):
+    """Geo pipeline penuh satu kandidat pre-geo: dua pass
+    strict/slack @geo_iters seed11, chain 3600/1200/1200
+    seed11/23/37 target tcov-.01, lalu (hanya geoext, kota
+    edges>24000) A2 seed53+71 x1200 target tcov-.01 yang sama.
+    Tiap pass diterima hanya di dalam bound-nya + len turun,
+    fallback net sebelumnya. Return dict kandidat + adj3 + cpu."""
+    tcov, tdet, tcut = targets
     t_geo = time.process_time()
     gn, gl, gm, _gobj = geo_weighted(city, nodes0, links0,
                                      (tcov, tdet, tcut),
                                      iters=geo_iters, seed=11)
     geo1_accept = bool(_feas_strict(gm, tcov, tdet, tcut)
-                       and gm['length'] < m['length'] - 1e-9)
+                       and gm['length'] < m_port['length'] - 1e-9)
     if geo1_accept:
         cur_nodes, cur_links, m_cur = gn, gl, gm
     else:
-        cur_nodes, cur_links, m_cur = nodes0, links0, m
+        cur_nodes, cur_links, m_cur = nodes0, links0, m_port
     slack_cut = min(0.01, 0.2 * tcut)
     gtgt = (tcov - 0.005, tdet + 0.01, tcut + slack_cut)
     gn2, gl2, gm2, _gobj2 = geo_weighted(city, cur_nodes, cur_links,
@@ -2172,13 +2263,15 @@ def solve_full(people, peaks, iters=None, arm_iters=None,
                        and gm2['length'] < m_cur['length'] - 1e-9)
     if geo2_accept:
         cur_nodes, cur_links, m_cur = gn2, gl2, gm2
-    # geo chain pass3-5 cov010 (geoslack terukur 24 Des: avg final
-    # 56,2201 -> 55,5755, robust15/15, margin cov min +.0103):
-    # target tcov-.01/tdet+.01/tcut+slack, terima hanya di dalam
-    # bound + len turun, fallback net sebelumnya.
     gtgt3 = (tcov - 0.01, tdet + 0.01, tcut + slack_cut)
+    chain_passes = [(3600, 11), (1200, 23), (1200, 37)]
+    if geoext:
+        # A2 geoext: dua pass tambahan seed53/71 x1200 tcov-.01.
+        # Hanya kota edges>24000 (lihat solve_full: tier1.0 satu
+        # kandidat, geo1200, grasp cap mendanai cpu-nya).
+        chain_passes = chain_passes + [(1200, 53), (1200, 71)]
     geo_chain_accept = []
-    for _giters, _seed in ((3600, 11), (1200, 23), (1200, 37)):
+    for _giters, _seed in chain_passes:
         gn3, gl3, gm3, _gobj3 = geo_weighted(
             city, cur_nodes, cur_links, gtgt3,
             iters=_giters, seed=_seed)
@@ -2190,12 +2283,175 @@ def solve_full(people, peaks, iters=None, arm_iters=None,
         geo_chain_accept.append(_acc)
         if _acc:
             cur_nodes, cur_links, m_cur = gn3, gl3, gm3
-    geo_cpu = time.process_time() - t_geo
-    geo_accept = bool(geo1_accept or geo2_accept
-                      or any(geo_chain_accept))
-    if geo_accept:
-        nodes, links, m_final = cur_nodes, cur_links, m_cur
+    return dict(label=label, nodes=cur_nodes, links=cur_links,
+                pre_nodes=nodes0, pre_links=links0,
+                m=m_cur, m_portfolio=m_port,
+                accept=bool(geo1_accept or geo2_accept
+                            or any(geo_chain_accept)),
+                accept_strict=geo1_accept, accept_slack=geo2_accept,
+                accept_chain=geo_chain_accept[:3],
+                accept_geoext=(geo_chain_accept[3:]
+                               if geoext else []),
+                m_strict=gm, m_slack=gm2,
+                adj3=_adj3(m_cur, tcov, tdet, tcut),
+                cpu_s=time.process_time() - t_geo)
+
+
+def _geo_candidates(cand_args, parallel):
+    """Jalankan kandidat geo; parallel=fork-2 (satu kandidat per
+    proses, wall = max cpu), selain itu sekuensial. Hasil
+    counted-iter identik kedua mode."""
+    if not parallel or len(cand_args) < 2:
+        return [_geo_candidate(*a) for a in cand_args]
+    kids = []
+    for args in cand_args:
+        rfd, wfd = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.close(rfd)
+                data = _pickle.dumps(_geo_candidate(*args))
+                while data:
+                    nw = os.write(wfd, data)
+                    data = data[nw:]
+                os.close(wfd)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        os.close(wfd)
+        kids.append((pid, rfd))
+    got, ok = [], True
+    for pid, rfd in kids:
+        chunks = []
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(rfd)
+        _pid, status = os.waitpid(pid, 0)
+        if status != 0 or not chunks:
+            ok = False
+        else:
+            got.append(_pickle.loads(b''.join(chunks)))
+    if not ok or len(got) != len(cand_args):
+        raise RuntimeError('geo worker gagal')
+    return got
+
+
+def solve_full(people, peaks, iters=None, arm_iters=None,
+               geo_iters=None):
+    """Pipeline penuh v12; return dict nodes/links/targets/records/
+    geo/checkpoint. iters = budget T (arm T/2*ARM_SCALE*tier
+    paralel 2-proc, snapshot tier1.0 @T/2*ARM_SCALE, T/5*ARM_SCALE
+    sekuensial dgn snapshot rasio tier sama); arm_iters eksplisit
+    (eval A/B) = sekuensial @arm_iters/arm final, snapshot
+    @min(arm_iters, T//2), hasil counted-iter identik paralel.
+    Kota edges>24000: grasp015 di-cap 25% iterasi + geoext A2
+    (seed53+71 x1200 tcov-.01 sesudah chain). Alasan runtime
+    generik (hanya edges, bukan nama kota): edges>24000 <=>
+    T=24e6/edges<1000 <=> arm_tier1.0 (snapshot=final, SATU
+    kandidat geo) dan geo_iters1200 (bukan 5000); cap grasp
+    membebaskan makespan arm (Seoul-like terukur LPT 685->549,
+    grasp tidak terpilih di kota edges>24000 terukur, gap adj
+    +5,0..+19,2) yang mendanai geoext +~43 cpu -> LPT ~592<600.
+    Kota edges<=24000 sebaliknya tier>=1.5 + geo5000 + dua
+    kandidat geo paralel + grasp tanpa cap (sering terpilih)
+    dgn headroom LPT tipis (Vienna-like 593; +geoext ~20 ->
+    613>600), jadi geoext TIDAK dijalankan di sana."""
+    (tcov, tdet, tcut), info = generic_targets(people, peaks)
+    city = {'people': people, 'peaks': peaks}
+    t_build = time.process_time()
+    C = Union75City(city)
+    build_cpu = time.process_time() - t_build
+    edges = len(C.edges)
+    if iters is None:
+        iters = int(np.clip(round(24000000 / max(edges, 1)),
+                            500, 2400))
+    if geo_iters is None:
+        # geo5000 kota kecil (madridvienna terukur), Seoul besar 1200
+        geo_iters = 5000 if edges <= 24000 else 1200
+    # arm tier skala final (madridvienna): T>=1300 x2, T>=1000 x1.5
+    arm_tier = 2.0 if iters >= 1300 else 1.5 if iters >= 1000 else 1.0
+    geoext = edges > 24000
+
+    def grasp_cap(final_arm):
+        return (max(1, int(0.25 * final_arm)) if geoext
+                else final_arm)
+
+    if arm_iters is not None:
+        final_arm = arm_iters
+        snapshot_arm = min(final_arm, iters // 2)
+        grasp_arm = grasp_cap(final_arm)
+        sel, m, records, snapshot = solve_portfolio(
+            C, tcov, tdet, tcut, final_arm, parallel=False,
+            snapshot_iters=snapshot_arm, grasp_iters=grasp_arm)
+        mode = 'seq-eval'
+        geo_parallel = False
     else:
+        try:
+            ncpu = len(os.sched_getaffinity(0))
+        except Exception:
+            ncpu = os.cpu_count() or 1
+        done_par = False
+        if ncpu >= 2:
+            final_arm = max(1, int(iters // 2 * ARM_SCALE
+                                   * arm_tier))
+            snapshot_arm = max(1, int(iters // 2 * ARM_SCALE))
+            grasp_arm = grasp_cap(final_arm)
+            try:
+                sel, m, records, snapshot = solve_portfolio(
+                    C, tcov, tdet, tcut, final_arm, parallel=True,
+                    snapshot_iters=snapshot_arm,
+                    grasp_iters=grasp_arm)
+                mode = 'par5'
+                geo_parallel = True
+                done_par = True
+            except Exception:
+                done_par = False
+        if not done_par:
+            final_arm = max(1, int(iters / 5 * ARM_SCALE))
+            snapshot_arm = max(1, int(final_arm / arm_tier))
+            grasp_arm = grasp_cap(final_arm)
+            sel, m, records, snapshot = solve_portfolio(
+                C, tcov, tdet, tcut, final_arm, parallel=False,
+                snapshot_iters=snapshot_arm, grasp_iters=grasp_arm)
+            mode = 'seq-split'
+            geo_parallel = False
+    chosen_final = [x for x in records if x['chosen']][0]['name']
+    # Kandidat checkpoint post-geo: tier akhir selalu; tier1.0 hanya
+    # bila sel snapshot terpilih beda dari sel akhir (tier1.0 kota
+    # edges besar snapshot=final -> satu kandidat).
+    cand_specs = [('final', chosen_final, sel, m)]
+    if not np.array_equal(snapshot['sel'], sel):
+        cand_specs.append(('tier1', snapshot['chosen'],
+                           snapshot['sel'], snapshot['m_std']))
+    cand_args = []
+    for label, _arm, csel, cm in cand_specs:
+        links0 = [[int(C.edges[i][0]), int(C.edges[i][1])]
+                  for i in np.where(csel)[0]]
+        cand_args.append((city, C.nodes.tolist(), links0, cm,
+                          (tcov, tdet, tcut), geo_iters, geoext,
+                          label))
+    try:
+        geo_cands = _geo_candidates(cand_args, geo_parallel)
+    except Exception:
+        geo_cands = _geo_candidates(cand_args, False)
+    for (label, arm, _csel, _cm), gc in zip(cand_specs, geo_cands):
+        gc['arm'] = arm
+    # Pilih adj3 post-geo terendah; tie -> tier akhir (kandidat
+    # pertama, hanya diganti bila adj3 lebih rendah >1e-9).
+    chosen_geo = geo_cands[0]
+    for gc in geo_cands[1:]:
+        if gc['adj3'] < chosen_geo['adj3'] - 1e-9:
+            chosen_geo = gc
+    m_final = chosen_geo['m']
+    if chosen_geo['accept']:
+        nodes, links = chosen_geo['nodes'], chosen_geo['links']
+    else:
+        links0 = chosen_geo['pre_links']
         npeak = len(peaks)
         used = sorted(set([x for l in links0 for x in l])
                       | set(range(npeak)))
@@ -2203,19 +2459,46 @@ def solve_full(people, peaks, iters=None, arm_iters=None,
         remap = {old: i for i, old in enumerate(order)}
         nodes = [[float(x) for x in C.nodes[u]] for u in order]
         links = [[int(remap[a]), int(remap[b])] for a, b in links0]
-        m_final = m
+        m_final = chosen_geo['m_portfolio']
     return dict(nodes=nodes, links=links, targets=(tcov, tdet, tcut),
                 info=info, records=records, mode=mode,
-                edges=len(C.edges), budget_T=iters,
-                arm_iters=records[0]['arm_iters'],
-                build_cpu_s=build_cpu, m_portfolio=m, m_final=m_final,
-                pre_nodes=nodes0, pre_links=links0,
-                geo=dict(iters=geo_iters, accept=geo_accept,
-                         accept_strict=geo1_accept,
-                         accept_slack=geo2_accept,
-                         accept_chain=geo_chain_accept,
-                         m=m_final, m_strict=gm, m_slack=gm2,
-                         cpu_s=geo_cpu))
+                edges=edges, budget_T=iters, arm_tier=arm_tier,
+                arm_iters=final_arm, snapshot_iters=snapshot_arm,
+                grasp_iters=grasp_arm, geoext=geoext,
+                chosen_arm=chosen_geo['arm'],
+                chosen_candidate=chosen_geo['label'],
+                snapshot=snapshot,
+                build_cpu_s=build_cpu,
+                m_portfolio=chosen_geo['m_portfolio'],
+                m_final=m_final,
+                pre_nodes=chosen_geo['pre_nodes'],
+                pre_links=chosen_geo['pre_links'],
+                geo=dict(iters=geo_iters,
+                         accept=chosen_geo['accept'],
+                         accept_strict=chosen_geo['accept_strict'],
+                         accept_slack=chosen_geo['accept_slack'],
+                         accept_chain=chosen_geo['accept_chain'],
+                         accept_geoext=chosen_geo['accept_geoext'],
+                         geoext=geoext,
+                         chosen_label=chosen_geo['label'],
+                         candidates=[dict(
+                             label=gc['label'], arm=gc['arm'],
+                             adj3=gc['adj3'], cpu_s=gc['cpu_s'],
+                             accept=gc['accept'],
+                             accept_strict=gc['accept_strict'],
+                             accept_slack=gc['accept_slack'],
+                             accept_chain=gc['accept_chain'],
+                             accept_geoext=gc['accept_geoext'],
+                             m=gc['m'],
+                             m_portfolio=gc['m_portfolio'])
+                             for gc in geo_cands],
+                         m=m_final, m_strict=chosen_geo['m_strict'],
+                         m_slack=chosen_geo['m_slack'],
+                         # cpu_s = wall geo model paralel (max
+                         # kandidat); cpu_sum_s = total cpu geo.
+                         cpu_s=max(gc['cpu_s'] for gc in geo_cands),
+                         cpu_sum_s=sum(gc['cpu_s']
+                                       for gc in geo_cands)))
 
 
 def solve(people, peaks, iters=None):
@@ -2223,11 +2506,11 @@ def solve(people, peaks, iters=None):
     r = solve_full(people, peaks, iters=iters)
     tcov, tdet, tcut = r['targets']
     m = r['m_final']
-    chosen = [x for x in r['records'] if x['chosen']][0]['name']
     print('target %.3f/%.2f/%.3f edges %d arm_iters %d mode %s arm %s '
-          'geo%s len %.1f cov %.3f det %.3f cut %.3f'
+          'cand %s geo%s geoext%s len %.1f cov %.3f det %.3f cut %.3f'
           % (tcov, tdet, tcut, r['edges'], r['arm_iters'], r['mode'],
-             chosen, r['geo']['accept'], m['length'], m['cov'],
+             r['chosen_arm'], r['chosen_candidate'],
+             r['geo']['accept'], r['geoext'], m['length'], m['cov'],
              m['detour'], m['cut']), flush=True)
     return r['nodes'], r['links']
 
